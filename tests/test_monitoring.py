@@ -176,3 +176,12 @@ class TestAirflowDAGLogic:
             min_improvement=1e-4,
         )
         assert res["action"] == "promoted"
+
+
+def test_gate_refuses_missing_candidate_provenance():
+    from src.orchestration.retrain_dag import execute_gate_task
+
+    task_instance = MagicMock()
+    task_instance.xcom_pull.return_value = {"candidate_version": "7"}
+    with pytest.raises(ValueError, match="candidate provenance"):
+        execute_gate_task(ti=task_instance)

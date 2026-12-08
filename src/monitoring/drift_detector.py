@@ -113,6 +113,10 @@ def detect_feature_drift(
     if missing_cols:
         raise ValueError(f"Missing required feature columns for drift detection: {missing_cols}")
 
+    for frame in (reference_data, current_data):
+        if frame.empty or not np.isfinite(frame[FEATURE_COLUMNS].to_numpy(dtype=float)).all():
+            raise ValueError("Drift detection requires nonempty windows with finite features.")
+
     drifted_features: list[str] = []
     feature_metrics: dict[str, dict[str, Any]] = {}
 
@@ -189,24 +193,13 @@ def detect_feature_drift(
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-    print("[DRIFT DETECTOR] Loading baseline reference features...")
-    ref_df = load_reference_features(sample_size=5000)
+    import argparse
+    from src.orchestration.retrain_dag import execute_drift_check
 
-    # Use hold-out slice for current distribution comparison
-    all_df = pd.read_parquet(DEFAULT_FEATURE_STORE_PATH, columns=FEATURE_COLUMNS)
-    cur_df = all_df.iloc[TRAIN_SPLIT_ROW_COUNT:].sample(
-        n=min(5000, len(all_df) - TRAIN_SPLIT_ROW_COUNT), random_state=42
-    )
-
-    print("[DRIFT DETECTOR] Running two-sample drift evaluation...")
-    report_output = Path(__file__).resolve().parent.parent.parent / "reports" / "data_drift_report.html"
-    drift_result = detect_feature_drift(ref_df, cur_df, html_report_path=report_output)
-
-    print(f"\n--- Drift Evaluation Summary ---")
-    print(f"Drift Detected: {drift_result['drift_detected']}")
-    print(f"Drift Share: {drift_result['drift_share']:.2%} ({drift_result['drifted_features_count']}/{drift_result['total_features_count']} features)")
-    print(f"Key Features Drifted: {drift_result['key_features_drifted']}")
-    if drift_result['html_report_path']:
-        print(f"Evidently Report Saved: {drift_result['html_report_path']}")
-
+    parser = argparse.ArgumentParser(description="Check recent FraudStream transactions for drift.")
+    parser.add_argument("--current-data", type=Path, help="Optional raw or transformed Parquet window.")
+    parser.add_argument("--reference", type=Path, help="Optional baseline feature snapshot.")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    result = execute_drift_check(reference_path=args.reference, current_data_path=args.current_data)
+    print({key: value for key, value in result.items() if key != "feature_metrics"})

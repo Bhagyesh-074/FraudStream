@@ -115,11 +115,10 @@ class TestPromotionGatingLogic:
         assert result["promoted_version"] == "2"
         assert result["previous_production_version"] == "1"
 
-        # Verify old was archived and candidate was promoted
-        calls = mock_mlflow_client.transition_model_version_stage.call_args_list
-        assert len(calls) == 2
-        assert calls[0].kwargs == {"name": "fraudstream-xgboost", "version": "1", "stage": "Archived"}
-        assert calls[1].kwargs == {"name": "fraudstream-xgboost", "version": "2", "stage": "Production"}
+        mock_mlflow_client.transition_model_version_stage.assert_called_once_with(
+            name="fraudstream-xgboost", version="2", stage="Production",
+            archive_existing_versions=True,
+        )
 
     def test_inferior_candidate_is_rejected_and_remains_in_staging(self, mock_mlflow_client):
         from src.pipeline.train import evaluate_and_gate_candidate
@@ -245,7 +244,7 @@ class TestServingModelLoaderGovernance:
 
         client = TestClient(app)
         response = client.get("/health")
-        assert response.status_code == 200
+        assert response.status_code == 503
         data = response.json()
         assert "model_source" in data
         assert data["model_source"] in ("registry", "local_fallback")

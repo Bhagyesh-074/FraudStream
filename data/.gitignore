@@ -2,3 +2,4 @@
 /feature_store
 /test_predictions.csv
 /bootstrap_auc_pr_results.csv
+/.feature_store.lock

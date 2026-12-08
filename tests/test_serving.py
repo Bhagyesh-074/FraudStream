@@ -233,40 +233,24 @@ class TestScoringStats:
 # --- API Tests ---
 
 class TestAPI:
-    @pytest.fixture
-    def client(self):
-        try:
-            from fastapi.testclient import TestClient
-        except ImportError:
-            pytest.skip("fastapi not installed")
+    def test_health_tracks_worker_readiness(self, monkeypatch):
+        from fastapi.testclient import TestClient
         from src.serving import api
-        # Set module-level state for testing
-        api._model_loaded = True
-        api._threshold = 0.031
-        api._stats = api.ScoringStats()
-        api._stats.record({"Amount": 100}, 2.5, False)
-        api._stats.record({"Amount": 999}, 1.0, True)
-        return TestClient(api.app)
 
-    def test_health_endpoint(self, client):
-        resp = client.get("/health")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["status"] == "healthy"
-        assert data["model_loaded"] is True
-        assert data["threshold"] == 0.031
+        def worker(**kwargs):
+            kwargs["stats"].record({"Amount": 100}, 2.5, False)
+            kwargs["ready_event"].set()
+            kwargs["stop_event"].wait()
+            kwargs["ready_event"].clear()
 
-    def test_stats_endpoint(self, client):
-        resp = client.get("/stats")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["total_scored"] == 2
-        assert data["total_flagged"] == 1
-        assert "latency_ms" in data
-
-    def test_recent_endpoint(self, client):
-        resp = client.get("/recent")
-        assert resp.status_code == 200
-        data = resp.json()
-        assert isinstance(data, list)
-        assert len(data) == 2
+        monkeypatch.setattr(api, "load_serving_bundle", lambda: (object(), 0.031))
+        monkeypatch.setattr(api, "run_scoring_consumer", worker)
+        app = api.create_app()
+        assert TestClient(app).get("/health").status_code == 503
+        with TestClient(app) as client:
+            assert client.get("/health").json()["threshold"] == 0.031
+            assert client.get("/health").status_code == 200
+            assert client.get("/stats").json()["total_scored"] == 1
+            assert client.get("/recent").json() == [{"Amount": 100}]
+            assert client.get("/recent?n=0").status_code == 422
+        assert TestClient(app).get("/health").status_code == 503

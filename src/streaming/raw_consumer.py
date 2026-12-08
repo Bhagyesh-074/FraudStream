@@ -1,7 +1,8 @@
 """Kafka raw consumer writing immutable transaction micro-batches to Parquet."""
 
 import argparse
-import json
+import os
+import math
 import time
 import uuid
 from datetime import datetime, timezone
@@ -10,7 +11,10 @@ from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from confluent_kafka import Consumer, KafkaError
+from confluent_kafka import Consumer, Producer, KafkaError, TopicPartition
+
+from src.features.feature_logic import REQUIRED_RAW_COLUMNS
+from src.streaming.delivery import commit_offsets, decode_record, event_id, quarantine
 
 DEFAULT_TOPIC = "transactions-raw"
 DEFAULT_GROUP_ID = "fraudstream-raw-consumer-group"
@@ -28,7 +32,7 @@ def create_consumer(
         "bootstrap.servers": bootstrap_servers,
         "group.id": group_id,
         "auto.offset.reset": auto_offset_reset,
-        "enable.auto.commit": True,
+        "enable.auto.commit": False,
     })
 
 
@@ -51,8 +55,16 @@ def flush_batch_to_parquet(buffer: list[dict[str, Any]], base_dir: Path) -> Path
     batch_filename = f"batch_{int(now.timestamp() * 1000)}_{uuid.uuid4().hex[:8]}.parquet"
     filepath = target_dir / batch_filename
 
-    table = pa.Table.from_pylist(buffer)
-    pq.write_table(table, filepath)
+    columns = dict.fromkeys(key for record in buffer for key in record)
+    table = pa.Table.from_pylist([{key: record.get(key) for key in columns} for record in buffer])
+    temporary = filepath.with_suffix(".tmp")
+    try:
+        pq.write_table(table, temporary)
+        with temporary.open("rb+") as handle:
+            os.fsync(handle.fileno())
+        temporary.replace(filepath)
+    finally:
+        temporary.unlink(missing_ok=True)
     return filepath
 
 
@@ -71,59 +83,74 @@ def consume_to_raw_zone(
     base_dir.mkdir(parents=True, exist_ok=True)
 
     consumer = create_consumer(bootstrap_servers, group_id)
-    consumer.subscribe([topic])
-    print(f"[CONSUMER] Subscribed to topic '{topic}' (group='{group_id}', batch_size={batch_size})")
-
-    buffer: list[dict[str, Any]] = []
+    producer = Producer({"bootstrap.servers": bootstrap_servers, "enable.idempotence": True})
+    buffer = []
+    offsets = {}
     total_written = 0
-    last_msg_time = time.time()
-    start_time = time.time()
+    last_msg_time = time.monotonic()
+    last_flush = last_msg_time
+
+    def flush_pending():
+        nonlocal total_written, last_flush
+        if not offsets:
+            return
+        flush_batch_to_parquet(buffer, base_dir)
+        commit_offsets(consumer, offsets=list(offsets.values()))
+        total_written += len(buffer)
+        buffer.clear()
+        offsets.clear()
+        last_flush = time.monotonic()
+
+    def discard_lost(*_):
+        buffer.clear()
+        offsets.clear()
+
+    # Flush records from a previous assignment before polling that partition again.
+    consumer.subscribe([topic], on_revoke=lambda *_: flush_pending(), on_lost=discard_lost)
 
     try:
-        while True:
-            if max_messages is not None and total_written + len(buffer) >= max_messages:
-                break
-
+        while max_messages is None or total_written + len(buffer) < max_messages:
+            if time.monotonic() - last_flush >= 5:
+                flush_pending()
             msg = consumer.poll(poll_timeout)
-
             if msg is None:
-                if idle_timeout and (time.time() - last_msg_time) > idle_timeout:
-                    print(f"[CONSUMER] Idle timeout ({idle_timeout}s) reached without new messages. Stopping.")
+                if idle_timeout and time.monotonic() - last_msg_time > idle_timeout:
                     break
                 continue
-
             if msg.error():
-                if msg.error().code() == KafkaError._PARTITION_EOF:
-                    continue
-                print(f"[CONSUMER] Kafka error: {msg.error()}")
+                if msg.error().code() != KafkaError._PARTITION_EOF:
+                    print(f"[CONSUMER] Kafka error: {msg.error()}")
                 continue
+            last_msg_time = time.monotonic()
+            try:
+                record = decode_record(msg)
+                if not set(REQUIRED_RAW_COLUMNS).issubset(record):
+                    raise ValueError("Missing required transaction fields.")
+                if record.keys() - {*REQUIRED_RAW_COLUMNS, "Class"}:
+                    raise ValueError("Unexpected transaction fields.")
+                if any(type(record[key]) not in (float, int) or not math.isfinite(record[key])
+                       for key in REQUIRED_RAW_COLUMNS):
+                    raise ValueError("Transaction fields must be finite numbers.")
+                if record["Amount"] < 0 or record["Time"] < 0:
+                    raise ValueError("Amount and Time must be nonnegative.")
+                if record.get("Class") not in (None, 0, 1):
+                    raise ValueError("Class must be 0, 1, or absent.")
+            except (ValueError, UnicodeError, OverflowError) as error:
+                quarantine(producer, msg, "raw", error)
+            else:
+                buffer.append({**record, "event_id": event_id(msg)})
 
-            last_msg_time = time.time()
-            record = json.loads(msg.value().decode("utf-8"))
-            buffer.append(record)
-
+            partition = (msg.topic(), msg.partition())
+            offsets[partition] = TopicPartition(*partition, msg.offset() + 1)
             if len(buffer) >= batch_size:
-                parquet_path = flush_batch_to_parquet(buffer, base_dir)
-                total_written += len(buffer)
-                print(f"[CONSUMER] Flushed {len(buffer)} records -> {parquet_path.name} (total: {total_written:,})")
-                buffer.clear()
-
-        if buffer:
-            parquet_path = flush_batch_to_parquet(buffer, base_dir)
-            total_written += len(buffer)
-            print(f"[CONSUMER] Final flush {len(buffer)} records -> {parquet_path.name} (total: {total_written:,})")
-            buffer.clear()
-
+                flush_pending()
+        flush_pending()
     except KeyboardInterrupt:
-        print("\n[CONSUMER] Interrupted by user, flushing pending records...")
-        if buffer:
-            flush_batch_to_parquet(buffer, base_dir)
-            total_written += len(buffer)
-            buffer.clear()
+        flush_pending()
     finally:
+        # An error must leave uncommitted records available for replay.
+        offsets.clear()
         consumer.close()
-        elapsed = time.time() - start_time
-        print(f"[CONSUMER] Consumer closed. Total records written to raw zone: {total_written:,} in {elapsed:.2f}s")
 
     return total_written
 

@@ -226,3 +226,10 @@ class TestModelRegressionAgainstPhase2:
         assert abs(recomputed_auc_pr - PHASE2_BENCHMARK_AUC_PR) < 0.0001, (
             f"Regression detected: Recomputed AUC-PR {recomputed_auc_pr:.6f} differs from Phase 2 baseline {PHASE2_BENCHMARK_AUC_PR:.6f}"
         )
+
+
+@pytest.mark.parametrize(("field", "value"), [("Amount", -2), ("Time", float("inf")), ("V1", float("-inf"))])
+def test_invalid_numeric_features_are_rejected(sample_raw_record, field, value):
+    record = {**sample_raw_record, field: value}
+    with pytest.raises(ValueError, match="finite|nonnegative"):
+        compute_features(record)

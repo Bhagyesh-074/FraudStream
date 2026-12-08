@@ -17,11 +17,12 @@ flowchart TD
     Scorer -->|Topic: transactions-scored| ScoredTopic[Kafka Topic: transactions-scored]
     Scorer --> API[FastAPI Telemetry Service :8000<br/>/health, /stats, /recent]
     
-    FeatureStore[(Parquet Feature Store<br/>features_v1.parquet)] -.-> Scorer
-    FeatureStore -.-> DriftDetector[Evidently Drift Detector<br/>KS-Test & Wasserstein]
+    RawSink --> DriftDetector[KS test and Evidently report]
+    RegistryReference[Production reference features] --> DriftDetector
+    LabeledData[New labeled dataset] --> Retrain
     
-    DriftDetector -->|Drift Alert| Airflow[Apache Airflow DAG :8080]
-    Airflow --> Retrain[Retrain Candidate Model]
+    DriftDetector --> Airflow[Apache Airflow DAG :8080]
+    Airflow -->|Drift or schedule with labels| Retrain[Train candidate model]
     Retrain --> Gate{Promotion Gate<br/>AUC-PR > Prod + 1e-4}
     Gate -->|Pass| MLflowProd[MLflow Registry :Production]
     Gate -->|Fail / Tie| MLflowStaging[MLflow Registry :Staging]
@@ -29,21 +30,21 @@ flowchart TD
 
 ---
 
-## Operating Parameters & Performance
+## Historical Baseline Results
 
 | Parameter / Metric | Value | Description |
 |---|---|---|
 | **Dataset Size** | 284,807 records | Kaggle Credit Card Fraud dataset (492 frauds, 0.172% prevalence) |
 | **Hold-out Test Size** | 56,962 records | Chronological 20% hold-out split containing 75 fraud cases |
-| **Model Champion** | XGBoost | Trained with `scale_pos_weight=577.88` on training split |
+| **Model Champion** | XGBoost | Trained with `scale_pos_weight=545.39` on training split |
 | **Test AUC-PR** | `0.7996` | Area Under the Precision-Recall Curve |
-| **Test AUC-ROC** | `0.9782` | Area Under the Receiver Operating Characteristic Curve |
+| **Test AUC-ROC** | `0.985340` | Area Under the Receiver Operating Characteristic Curve |
 | **Decision Threshold** | `0.0310` | Calibrated against cost matrix ($122.21 FN cost vs. $10.00 FP friction) |
 | **Test Recall @ 0.031** | `81.33%` | 61 of 75 fraudulent transactions caught |
 | **Test Precision @ 0.031** | `56.48%` | 61 true positives, 47 false positives |
-| **Expected Cost @ 0.031** | `$2,180.96` | 76.2% reduction in business losses vs default 0.50 threshold ($9,165.75) |
-| **Scoring Latency (p50)** | `7.17 ms` | Kafka read + feature transform + XGBoost prediction |
-| **Scoring Latency (p95)** | `8.21 ms` | Under continuous streaming load |
+| **Expected Cost @ 0.031** | `$2,180.96` | 8.82% lower estimated cost than threshold 0.50 ($2,392.02) |
+| **Scoring Latency (p50)** | `7.17 ms` | Feature transform and XGBoost prediction, based on a historical local run |
+| **Scoring Latency (p95)** | `8.21 ms` | Historical local scoring measurement |
 | **Promotion Delta ($\epsilon$)** | `1e-4` (0.0001) | Minimum AUC-PR improvement required to promote over active champion |
 | **Key Drift Anchors** | `V17, V14, V12, V10, V16` | Top discriminating features monitored for distribution shifts |
 
@@ -94,11 +95,15 @@ docker compose ps
 
 ## Running the Components
 
-### 1. Train Baseline Model & Calibrate Threshold
-Generates the versioned feature store (`data/feature_store/features_v1.parquet`), trains the XGBoost baseline, calibrates the cost-optimal threshold (0.031), logs the experiment run to MLflow (`sqlite:///mlflow.db`), and saves the champion model to `models/xgboost_baseline.json`:
+### 1. Train and evaluate a candidate
+
+The command splits the data chronologically into training (70%), threshold validation (10%), and final evaluation (20%). It logs the model, threshold, reference features and evaluation window to MLflow. The gate compares the candidate and champion on the same evaluation window. Only successful promotion publishes the local serving bundle at `models/production.json`.
+
 ```bash
 python -m src.pipeline.train
 ```
+
+Use `--compare-ensemble` to compare the autoencoder ensemble on the validation split. The 30-feature XGBoost model is the deployable candidate. The table above describes the original saved baseline, whose threshold was tuned on its evaluation split.
 
 ### 2. Stream Transactions to Kafka
 Replays transactions in chronological order to the `transactions-raw` topic:
@@ -116,18 +121,15 @@ In a separate terminal, run the raw consumer to partition incoming transactions 
 python -m src.streaming.raw_consumer --batch-size 500
 ```
 
-### 4. Real-Time Scoring Consumer
-In a separate terminal, consume from `transactions-raw`, calculate features, run inference using the champion model, and publish scored records with fraud probabilities to `transactions-scored`:
+### 4. Start scoring and telemetry
+
 ```bash
-python -m src.serving.scoring_consumer
+python -m src.serving.api
 ```
 
-### 5. Observability & Telemetry API
-Run the FastAPI service to monitor throughput, latency percentiles, and scored records:
-```bash
-uvicorn src.serving.api:app --host 0.0.0.0 --port 8000
-```
-*(Alternatively, run `python -m src.serving.api` to run both the scoring consumer and the FastAPI server in one process).*
+The API starts the Kafka scoring worker and loads the model with its versioned decision threshold. `uvicorn src.serving.api:app --port 8000` uses the same startup path. `/health` returns HTTP 503 while the worker is starting or unavailable.
+
+Both consumers commit offsets after their output is acknowledged or written. Output records include a source `event_id` for deduplication after a replay. Invalid messages go to `transactions-raw-raw-invalid` or `transactions-raw-scoring-invalid`. Latency percentiles cover the most recent 10,000 scores and exclude Kafka delivery and commits.
 
 #### Endpoints & Sample Responses
 - **Health Check** (`GET /health`):
@@ -167,26 +169,21 @@ uvicorn src.serving.api:app --host 0.0.0.0 --port 8000
   curl http://localhost:8000/recent?n=3
   ```
 
-### 6. Feature Drift Monitoring
-Run Evidently drift detection between baseline training distributions and current transactions (evaluates KS-test, Wasserstein distance, and top-5 discriminatory features `V17, V14, V12, V10, V16`):
+### 5. Drift monitoring and retraining
+
 ```bash
 python -m src.monitoring.drift_detector
 ```
-An interactive HTML drift report is generated at `reports/data_drift_report.html`.
 
-### 7. Airflow Orchestration & Retraining DAG
-Access the Airflow web interface at [http://localhost:8080](http://localhost:8080) (Username: `airflow`, Password: `airflow`).
+The detector uses up to 5,000 recent raw-zone records from the last seven days and compares them with the deployed model's training reference. Windows with fewer than 100 records report insufficient data. It writes `reports/data_drift_report.html` when the comparison runs. Use `--current-data` to compare a specific Parquet file.
 
-To execute DAG runs directly via CLI:
-- **Scheduled Drift Check (No Drift -> Retraining Skipped)**:
-  ```bash
-  docker compose exec airflow-webserver airflow dags test fraudstream_retrain_dag 2026-09-01
-  ```
-- **Drift-Triggered Retraining & Promotion Evaluation**:
-  ```bash
-  docker compose exec -e DRIFT_TRIGGER_TEST=1 airflow-webserver airflow dags test fraudstream_retrain_dag 2026-09-02
-  ```
-  *Note: A newly retrained candidate is only promoted to `Production` in the MLflow Model Registry if its AUC-PR exceeds the current production champion by more than 0.0001 (1e-4). Retraining runs on identical distributions or floating-point ties remain in `Staging`.*
+Airflow runs weekly and retrains only when a labeled dataset is configured and the run is scheduled or detects drift. Supply a CSV or Parquet file with the transaction fields and binary `Class` labels using `FRAUDSTREAM_LABELED_DATA` or the `labeled_data_path` DAG-run option. Relative paths resolve inside the project. Synthetic drift can be enabled with `"synthetic_drift": true` in DAG-run configuration.
+
+```bash
+docker compose exec airflow-webserver airflow dags test fraudstream_retrain_dag 2026-12-08
+```
+
+The Airflow UI is at [localhost:8080](http://localhost:8080) with the local development login `admin/admin`. Training, Airflow, and scoring default to the same project `mlflow.db`. If you configure `MLFLOW_TRACKING_URI`, set the same tracking and artifact access configuration in each process.
 
 ---
 

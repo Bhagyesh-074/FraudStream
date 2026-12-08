@@ -150,7 +150,8 @@ class TestKafkaStreamingIntegration:
         assert len(df_recovered) == n_records
 
         df_source = pd.read_csv(DEFAULT_CSV_PATH, nrows=n_records)
-        assert list(df_recovered.columns) == list(df_source.columns)
+        assert list(df_recovered.columns) == [*df_source.columns, "event_id"]
+        assert df_recovered["event_id"].nunique() == n_records
 
         # Confirm Time column preserved unmodified
         df_recovered_sorted = df_recovered.sort_values("Time").reset_index(drop=True)

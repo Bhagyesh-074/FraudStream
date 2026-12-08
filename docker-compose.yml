@@ -69,6 +69,8 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
       AIRFLOW__WEBSERVER__EXPOSE_CONFIG: 'true'
       PYTHONPATH: /opt/airflow:/opt/airflow/project
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-sqlite:////opt/airflow/project/mlflow.db}
+      FRAUDSTREAM_LABELED_DATA: ${FRAUDSTREAM_LABELED_DATA:-}
     volumes:
       - ./src/orchestration:/opt/airflow/dags
       - .:/opt/airflow/project
@@ -95,6 +97,8 @@ services:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
       AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
       PYTHONPATH: /opt/airflow:/opt/airflow/project
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-sqlite:////opt/airflow/project/mlflow.db}
+      FRAUDSTREAM_LABELED_DATA: ${FRAUDSTREAM_LABELED_DATA:-}
     volumes:
       - ./src/orchestration:/opt/airflow/dags
       - .:/opt/airflow/project

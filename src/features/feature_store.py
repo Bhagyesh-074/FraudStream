@@ -1,11 +1,13 @@
 """Lightweight versioned Parquet feature store with JSON manifest tracking."""
 
 import json
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from filelock import FileLock
 
 DEFAULT_STORE_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "feature_store"
 MANIFEST_NAME = "manifest.json"
@@ -25,9 +27,20 @@ def get_manifest(store_dir: str | Path = DEFAULT_STORE_DIR) -> dict[str, Any]:
 
 
 def _save_manifest(manifest: dict[str, Any], store_dir: Path) -> None:
-    path = _manifest_path(store_dir)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=store_dir, suffix=".tmp", delete=False
+    ) as handle:
+        temp = Path(handle.name)
+        try:
+            json.dump(manifest, handle, indent=2)
+        except BaseException:
+            handle.close()
+            temp.unlink(missing_ok=True)
+            raise
+    try:
+        temp.replace(_manifest_path(store_dir))
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def write_new_version(
@@ -36,28 +49,36 @@ def write_new_version(
     store_dir: str | Path = DEFAULT_STORE_DIR,
 ) -> int:
     """Persist feature DataFrame as a new versioned Parquet file without overwriting old versions."""
-    base_dir = Path(store_dir)
+    base_dir = Path(store_dir).resolve()
     base_dir.mkdir(parents=True, exist_ok=True)
 
-    manifest = get_manifest(base_dir)
-    existing_versions = [int(v) for v in manifest["versions"].keys()]
-    next_v = max(existing_versions) + 1 if existing_versions else 1
+    lockfile = base_dir.with_name(f".{base_dir.name}.lock")
+    with FileLock(lockfile, timeout=60):
+        manifest = get_manifest(base_dir)
+        next_v = max(map(int, manifest["versions"]), default=0) + 1
+        filepath = base_dir / f"features_v{next_v}.parquet"
+        while filepath.exists():
+            next_v += 1
+            filepath = base_dir / f"features_v{next_v}.parquet"
 
-    filename = f"features_v{next_v}.parquet"
-    filepath = base_dir / filename
-    df.to_parquet(filepath, index=False)
+        with tempfile.NamedTemporaryFile(dir=base_dir, suffix=".tmp", delete=False) as handle:
+            temp = Path(handle.name)
+        try:
+            df.to_parquet(temp, index=False)
+            temp.replace(filepath)
+            manifest["current_version"] = next_v
+            manifest["versions"][str(next_v)] = {
+                "filename": filepath.name,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "description": description,
+                "n_rows": len(df),
+                "n_columns": len(df.columns),
+                "columns": list(df.columns),
+            }
+            _save_manifest(manifest, base_dir)
+        finally:
+            temp.unlink(missing_ok=True)
 
-    manifest["current_version"] = next_v
-    manifest["versions"][str(next_v)] = {
-        "filename": filename,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "description": description,
-        "n_rows": int(len(df)),
-        "n_columns": int(df.shape[1]),
-        "columns": list(df.columns),
-    }
-
-    _save_manifest(manifest, base_dir)
     return next_v
 
 

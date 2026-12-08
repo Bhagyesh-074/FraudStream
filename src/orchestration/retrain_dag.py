@@ -10,7 +10,11 @@ Workflow:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import os
+
+import pandas as pd
+from mlflow.tracking import MlflowClient
 import logging
 from pathlib import Path
 from typing import Any
@@ -21,10 +25,64 @@ from src.monitoring.drift_detector import (
 )
 from src.pipeline.train import (
     evaluate_and_gate_candidate,
-    register_and_gate_model,
+    gate_registered_candidate,
 )
 
+from src.features.feature_logic import FEATURE_COLUMNS, compute_features
+from src.eda.profiling import load_dataset
+from src.pipeline.features import time_based_split
+from src.streaming.raw_consumer import DEFAULT_RAW_ZONE
+from src.tracking import MODEL_NAME, PROJECT_ROOT, project_artifact, tracking_uri
+
 logger = logging.getLogger(__name__)
+
+
+def production_reference():
+    client = MlflowClient(tracking_uri=tracking_uri())
+    versions = [v for v in client.search_model_versions(f"name='{MODEL_NAME}'")
+                if v.current_stage == "Production"]
+    if len(versions) > 1:
+        raise ValueError("Registry has multiple Production versions.")
+    if versions:
+        run_id = versions[0].run_id
+        artifact_uri = client.get_run(run_id).info.artifact_uri
+        local = project_artifact(artifact_uri)
+        if local and (local / "reference.parquet").is_file():
+            return pd.read_parquet(local / "reference.parquet")
+        if not local and any(item.path == "reference.parquet" for item in client.list_artifacts(run_id)):
+            return pd.read_parquet(client.download_artifacts(run_id, "reference.parquet"))
+        if str(versions[0].version) != "1":
+            raise ValueError("Production model has no drift reference.")
+    # The original champion predates registry reference artifacts.
+    try:
+        return load_reference_features(sample_size=5000)
+    except FileNotFoundError:
+        baseline, _ = time_based_split(load_dataset())
+        return compute_features(baseline.sample(n=min(len(baseline), 5000), random_state=42))
+
+
+def recent_raw_window(end: datetime):
+    start = end - timedelta(days=7)
+    frames = []
+    remaining = 10_000
+    for path in sorted(DEFAULT_RAW_ZONE.glob("date=*/hour=*/*.parquet"), reverse=True):
+        hour = datetime.fromisoformat(
+            f"{path.parent.parent.name[5:]}T{path.parent.name[5:]}:00:00+00:00"
+        )
+        if hour > end or hour + timedelta(hours=1) <= start:
+            continue
+        frame = pd.read_parquet(path).tail(remaining)
+        frames.append(frame)
+        remaining -= len(frame)
+        if remaining == 0:
+            break
+    if not frames:
+        return pd.DataFrame()
+    recent = pd.concat(frames, ignore_index=True)
+    if "event_id" in recent:
+        recent = recent[recent["event_id"].isna() | ~recent["event_id"].duplicated()]
+    return recent.head(5000)
+
 
 
 def decide_branch(drift_detected: bool, is_scheduled_cadence: bool = False) -> str:
@@ -51,30 +109,38 @@ def execute_drift_check(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Airflow task callable: runs Evidently drift detection."""
-    logger.info("Executing FraudStream feature drift detection...")
-    ref_df = load_reference_features(path=reference_path, sample_size=5000, random_state=42)
-
-    if current_data_path and Path(current_data_path).exists():
-        cur_df = load_reference_features(path=current_data_path, sample_size=5000, random_state=123)
-    else:
-        # If no explicit current path provided, sample from test split or baseline for demo
-        cur_df = ref_df.sample(n=min(len(ref_df), 2000), random_state=999).copy()
-
-    # Check for synthetic drift trigger via env var or DAG run conf (for automated testing)
-    import os
     conf = getattr(kwargs.get("dag_run"), "conf", None) or {}
-    if os.environ.get("DRIFT_TRIGGER_TEST") == "1" or conf.get("synthetic_drift"):
-        from src.monitoring.drift_detector import generate_synthetic_drift
-        logger.info("[TEST INJECTION] Applying synthetic feature perturbation to simulate active data drift...")
-        cur_df = generate_synthetic_drift(cur_df, amount_log_shift=3.0, v_mean_shift=2.0, random_state=123)
+    synthetic = os.getenv("DRIFT_TRIGGER_TEST") == "1" or conf.get("synthetic_drift")
+    if current_data_path:
+        current = pd.read_parquet(current_data_path)
+    elif synthetic:
+        current = None
+    else:
+        run_type = getattr(kwargs.get("dag_run"), "run_type", None)
+        cutoff = kwargs.get("data_interval_end") if run_type == "scheduled" else None
+        current = recent_raw_window(cutoff or datetime.now(timezone.utc))
 
-    report_path = html_report_path or Path("reports/data_drift_report.html")
+    if current is not None and len(current) < 100:
+        result = {"status": "insufficient_data", "drift_detected": False, "rows": len(current)}
+        if kwargs.get("ti"):
+            kwargs["ti"].xcom_push(key="drift_detected", value=False)
+        logger.info("Insufficient recent transactions for drift detection: %s", len(current))
+        return result
+
+    ref_df = (load_reference_features(path=reference_path, sample_size=5000)
+              if reference_path else production_reference())
+    if synthetic:
+        from src.monitoring.drift_detector import generate_synthetic_drift
+        cur_df = generate_synthetic_drift(ref_df, amount_log_shift=3.0, v_mean_shift=2.0)
+    elif set(FEATURE_COLUMNS).issubset(current.columns):
+        cur_df = current[FEATURE_COLUMNS]
+    else:
+        cur_df = compute_features(current)
+
+    if len(cur_df) > 5000:
+        cur_df = cur_df.sample(n=5000, random_state=123)
     drift_result = detect_feature_drift(
-        reference_data=ref_df,
-        current_data=cur_df,
-        drift_share_threshold=0.20,
-        p_value_threshold=0.05,
-        html_report_path=report_path,
+        ref_df, cur_df, html_report_path=html_report_path or PROJECT_ROOT / "reports/data_drift_report.html",
     )
 
     logger.info(
@@ -107,6 +173,10 @@ def execute_branching(**kwargs: Any) -> str:
     if dag_run and getattr(dag_run, "run_type", None) == "scheduled":
         is_scheduled = True
 
+    path = labeled_dataset_path(**kwargs)
+    if path is None:
+        logger.info("Skipping retraining because no labeled dataset was supplied.")
+        return "skip_retrain_task"
     return decide_branch(drift_detected=drift_detected, is_scheduled_cadence=is_scheduled)
 
 
@@ -127,51 +197,37 @@ def execute_gate_evaluation(
     )
 
 
+def labeled_dataset_path(**kwargs) -> Path | None:
+    conf = getattr(kwargs.get("dag_run"), "conf", None) or {}
+    value = conf.get("labeled_data_path") or os.getenv("FRAUDSTREAM_LABELED_DATA")
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    return path
+
+
 def execute_retrain_task(**kwargs: Any) -> dict[str, Any]:
-    """Airflow task callable: trains candidate model and logs candidate run."""
-    logger.info("Executing candidate model training...")
     from src.pipeline.train import run_training_pipeline
 
-    # Train candidate model and register to Staging stage without auto-promotion
-    res = run_training_pipeline(auto_gate=False)
-    candidate_version = res.get("candidate_version") or "1"
-    candidate_auc_pr = float(res.get("auc_pr", 0.799586))
-
-    ti = kwargs.get("ti")
-    if ti:
-        ti.xcom_push(key="candidate_version", value=candidate_version)
-        ti.xcom_push(key="candidate_auc_pr", value=candidate_auc_pr)
-
-    return {
-        "candidate_version": str(candidate_version),
-        "candidate_auc_pr": float(candidate_auc_pr),
-    }
+    path = labeled_dataset_path(**kwargs)
+    if path is None:
+        raise ValueError("Retraining requires an explicit labeled dataset.")
+    data = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
+    if "event_id" in data:
+        data = data[data["event_id"].isna() | ~data["event_id"].duplicated()]
+    return run_training_pipeline(auto_gate=False, dataset=data)
 
 
 def execute_gate_task(**kwargs: Any) -> dict[str, Any]:
-    """Airflow task callable: evaluates candidate against active Production model."""
     ti = kwargs.get("ti")
-    candidate_version = "1"
-    candidate_auc_pr = 0.799586
-    if ti:
-        candidate_version = ti.xcom_pull(task_ids="retrain_model_task", key="candidate_version") or "1"
-        candidate_auc_pr = float(ti.xcom_pull(task_ids="retrain_model_task", key="candidate_auc_pr") or 0.799586)
-
-    from mlflow.tracking import MlflowClient
-    client = MlflowClient()
-
-    gate_result = execute_gate_evaluation(
-        candidate_version=candidate_version,
-        candidate_auc_pr=candidate_auc_pr,
-        client=client,
-        model_name="fraudstream-xgboost",
-    )
-
-    logger.info("Gate evaluation result: %s", gate_result)
-    if ti:
-        ti.xcom_push(key="gate_result", value=gate_result)
-
-    return gate_result
+    candidate = ti.xcom_pull(task_ids="retrain_model_task") if ti else None
+    if not candidate or not candidate.get("candidate_version") or not candidate.get("run_id"):
+        raise ValueError("The retraining task did not return candidate provenance.")
+    return gate_registered_candidate(candidate["candidate_version"], candidate["run_id"])
 
 
 def execute_log_outcome_task(**kwargs: Any) -> None:
@@ -180,8 +236,8 @@ def execute_log_outcome_task(**kwargs: Any) -> None:
     gate_result = {}
     candidate_version = None
     if ti:
-        gate_result = ti.xcom_pull(task_ids="evaluate_and_gate_task", key="gate_result") or {}
-        candidate_version = ti.xcom_pull(task_ids="retrain_model_task", key="candidate_version")
+        gate_result = ti.xcom_pull(task_ids="evaluate_and_gate_task") or {}
+        candidate_version = (ti.xcom_pull(task_ids="retrain_model_task") or {}).get("candidate_version")
 
     action = gate_result.get("action", "unknown").upper()
     reason = gate_result.get("reason", "n/a")
@@ -192,8 +248,7 @@ def execute_log_outcome_task(**kwargs: Any) -> None:
 
     # Tag MLflow Model Registry version with retraining decision
     try:
-        from mlflow.tracking import MlflowClient
-        client = MlflowClient()
+        client = MlflowClient(tracking_uri=tracking_uri())
         if candidate_version:
             client.set_model_version_tag("fraudstream-xgboost", str(candidate_version), "retraining_outcome", action)
             client.set_model_version_tag("fraudstream-xgboost", str(candidate_version), "gate_reason", str(reason))
@@ -221,6 +276,7 @@ try:
         description="Drift-triggered and scheduled retraining with registry promotion gating",
         schedule="@weekly",
         catchup=False,
+        max_active_runs=1,
         tags=["mlops", "fraud-detection", "retraining"],
     )
 

@@ -1,106 +1,93 @@
-"""FastAPI observability layer for FraudStream scoring service."""
+"""FastAPI observability and scoring worker lifecycle."""
 
 import argparse
+from contextlib import asynccontextmanager
+import os
 import threading
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Query, Response
 
-from src.serving.model_loader import (
-    load_model,
-    load_threshold_config,
-    get_active_model_source,
-)
+from src.serving.model_loader import get_active_model_source, load_serving_bundle
 from src.serving.scoring_consumer import ScoringStats, run_scoring_consumer
 
-app = FastAPI(title="FraudStream Scoring Service", version="1.0.0")
 
-_stats: ScoringStats | None = None
-_threshold: float | None = None
-_model_loaded: bool = False
+def create_app(bootstrap_servers=None, idle_timeout=None, max_messages=None):
+    stats = ScoringStats()
+    ready = threading.Event()
+    threshold = None
+    worker = None
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        nonlocal threshold, stats, worker
+        model, threshold = load_serving_bundle()
+        stats = ScoringStats()
+        stop = threading.Event()
+        worker = threading.Thread(
+            target=run_scoring_consumer,
+            kwargs={
+                "model": model,
+                "threshold": threshold,
+                "stats": stats,
+                "bootstrap_servers": bootstrap_servers or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
+                "input_topic": os.getenv("FRAUDSTREAM_INPUT_TOPIC", "transactions-raw"),
+                "output_topic": os.getenv("FRAUDSTREAM_OUTPUT_TOPIC", "transactions-scored"),
+                "group_id": os.getenv("FRAUDSTREAM_SCORING_GROUP", "fraudstream-scoring-group"),
+                "idle_timeout": idle_timeout,
+                "max_messages": max_messages,
+                "stop_event": stop,
+                "ready_event": ready,
+            },
+            daemon=True,
+        )
+        worker.start()
+        try:
+            yield
+        finally:
+            ready.clear()
+            stop.set()
+            worker.join(timeout=15)
+            threshold = None
+
+    app = FastAPI(title="FraudStream Scoring Service", version="1.0.0", lifespan=lifespan)
+
+    @app.get("/health")
+    def health(response: Response):
+        healthy = threshold is not None and ready.is_set() and worker is not None and worker.is_alive()
+        if not healthy:
+            response.status_code = 503
+        return {
+            "status": "healthy" if healthy else "not_ready",
+            "model_loaded": threshold is not None,
+            "threshold": threshold,
+            "model_source": get_active_model_source(),
+        }
+
+    @app.get("/stats")
+    def scoring_stats():
+        return stats.snapshot()
+
+    @app.get("/recent")
+    def recent(n: int = Query(default=20, ge=1, le=100)):
+        return stats.get_recent(n)
+
+    return app
 
 
-def get_stats() -> ScoringStats:
-    global _stats
-    if _stats is None:
-        _stats = ScoringStats()
-    return _stats
+app = create_app()
 
 
-@app.get("/health")
-def health():
-    return {
-        "status": "healthy",
-        "model_loaded": _model_loaded,
-        "threshold": _threshold,
-        "model_source": get_active_model_source(),
-    }
-
-
-@app.get("/stats")
-def stats():
-    return get_stats().snapshot()
-
-
-@app.get("/recent")
-def recent(n: int = 20):
-    return get_stats().get_recent(n)
-
-
-def start_service(
-    host: str = "0.0.0.0",
-    port: int = 8000,
-    bootstrap_servers: str = "localhost:9092",
-    idle_timeout: float | None = None,
-    max_messages: int | None = None,
-):
-    """Start scoring consumer in background thread + FastAPI server."""
-    global _stats, _threshold, _model_loaded
-
-    model = load_model()
-    config = load_threshold_config()
-    _threshold = config["optimal_threshold"]
-    _model_loaded = True
-    _stats = ScoringStats()
-
-    print(f"[SERVICE] Model loaded. Threshold: {_threshold}")
-
-    stop_event = threading.Event()
-    consumer_thread = threading.Thread(
-        target=run_scoring_consumer,
-        kwargs={
-            "model": model,
-            "threshold": _threshold,
-            "stats": _stats,
-            "bootstrap_servers": bootstrap_servers,
-            "idle_timeout": idle_timeout,
-            "max_messages": max_messages,
-            "stop_event": stop_event,
-        },
-        daemon=True,
-    )
-    consumer_thread.start()
-
-    try:
-        uvicorn.run(app, host=host, port=port, log_level="warning")
-    finally:
-        stop_event.set()
-        consumer_thread.join(timeout=5)
+def start_service(host="0.0.0.0", port=8000, bootstrap_servers=None, idle_timeout=None, max_messages=None):
+    uvicorn.run(create_app(bootstrap_servers, idle_timeout, max_messages), host=host, port=port)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="FraudStream scoring service")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--bootstrap", default="localhost:9092")
-    parser.add_argument("--idle-timeout", type=float, default=None)
-    parser.add_argument("--max-messages", type=int, default=None)
+    parser.add_argument("--bootstrap")
+    parser.add_argument("--idle-timeout", type=float)
+    parser.add_argument("--max-messages", type=int)
     args = parser.parse_args()
-
-    start_service(
-        host=args.host,
-        port=args.port,
-        bootstrap_servers=args.bootstrap,
-        idle_timeout=args.idle_timeout,
-        max_messages=args.max_messages,
-    )
+    start_service(args.host, args.port, args.bootstrap, args.idle_timeout, args.max_messages)

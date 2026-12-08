@@ -1,6 +1,5 @@
 """Kafka scoring consumer: reads transactions, scores with XGBoost, publishes results."""
 
-import json
 import time
 import threading
 from collections import deque
@@ -11,7 +10,8 @@ import numpy as np
 import xgboost as xgb
 from confluent_kafka import Consumer, Producer, KafkaError
 
-from src.features.feature_logic import compute_features, FEATURE_COLUMNS
+from src.features.feature_logic import compute_record_features
+from src.streaming.delivery import commit_offsets, decode_record, event_id, publish_confirmed, quarantine
 
 DEFAULT_INPUT_TOPIC = "transactions-raw"
 DEFAULT_OUTPUT_TOPIC = "transactions-scored"
@@ -26,7 +26,7 @@ class ScoringStats:
         self._lock = threading.Lock()
         self.total_scored = 0
         self.total_flagged = 0
-        self.latencies: list[float] = []
+        self.latencies: deque[float] = deque(maxlen=10_000)
         self.recent: deque[dict] = deque(maxlen=recent_limit)
         self.start_time = time.time()
 
@@ -69,8 +69,8 @@ def score_record(
     """Score a single transaction record. Returns (scored_payload, latency_ms)."""
     t0 = time.perf_counter()
 
-    features_df = compute_features(record)
-    proba = float(model.predict_proba(features_df[FEATURE_COLUMNS])[:, 1][0])
+    features = compute_record_features(record)
+    proba = float(model.predict_proba(features)[0, 1])
     is_fraud = proba >= threshold
 
     latency_ms = (time.perf_counter() - t0) * 1000
@@ -97,16 +97,26 @@ def run_scoring_consumer(
     max_messages: int | None = None,
     idle_timeout: float | None = None,
     stop_event: threading.Event | None = None,
+    ready_event: threading.Event | None = None,
 ):
     """Consume from input topic, score each record, publish to output topic."""
     consumer = Consumer({
         "bootstrap.servers": bootstrap_servers,
         "group.id": group_id,
         "auto.offset.reset": "earliest",
-        "enable.auto.commit": True,
+        "enable.auto.commit": False,
     })
-    producer = Producer({"bootstrap.servers": bootstrap_servers})
-    consumer.subscribe([input_topic])
+    producer = Producer({"bootstrap.servers": bootstrap_servers, "enable.idempotence": True})
+
+    def assigned(*_):
+        if ready_event is not None:
+            ready_event.set()
+
+    def revoked(*_):
+        if ready_event is not None:
+            ready_event.clear()
+
+    consumer.subscribe([input_topic], on_assign=assigned, on_revoke=revoked, on_lost=revoked)
     print(f"[SCORER] Subscribed to '{input_topic}' (group='{group_id}', threshold={threshold})")
 
     _stop = stop_event or threading.Event()
@@ -129,23 +139,24 @@ def run_scoring_consumer(
             if msg.error():
                 if msg.error().code() == KafkaError._PARTITION_EOF:
                     continue
+                revoked()
                 print(f"[SCORER] Kafka error: {msg.error()}")
                 continue
 
             last_msg_time = time.time()
-            record = json.loads(msg.value().decode("utf-8"))
-
+            assigned()
             try:
+                record = decode_record(msg)
                 scored, latency_ms = score_record(record, model, threshold)
-            except Exception as e:
-                print(f"[SCORER] Scoring error: {e}")
+            except (ValueError, UnicodeError) as error:
+                quarantine(producer, msg, "scoring", error)
+                commit_offsets(consumer, message=msg)
                 continue
 
-            producer.produce(
-                output_topic,
-                json.dumps(scored).encode("utf-8"),
-            )
-            producer.poll(0)
+            key = event_id(msg)
+            scored["event_id"] = key
+            publish_confirmed(producer, output_topic, key, scored)
+            commit_offsets(consumer, message=msg)
 
             is_fraud = scored["is_fraud"]
             stats.record(scored, latency_ms, is_fraud)
@@ -168,7 +179,8 @@ def run_scoring_consumer(
     except KeyboardInterrupt:
         print("\n[SCORER] Interrupted.")
     finally:
-        producer.flush()
+        revoked()
+        producer.flush(10)
         consumer.close()
         snap = stats.snapshot()
         print(

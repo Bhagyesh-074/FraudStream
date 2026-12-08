@@ -40,7 +40,7 @@ def replay_stream(
         raise FileNotFoundError(f"CSV file not found at {csv_file}")
 
     producer = create_producer(bootstrap_servers)
-    df = pd.read_csv(csv_file)
+    df = pd.read_csv(csv_file).sort_values("Time", kind="stable")
     if start_row > 0:
         df = df.iloc[start_row:]
     if limit is not None:
